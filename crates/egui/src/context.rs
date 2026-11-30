@@ -1710,6 +1710,111 @@ impl Context {
         })
     }
 
+    /// Captures immutable hit-test authority for a viewport's last completed pass.
+    ///
+    /// Call this after [`Self::end_pass`] (or [`Self::run_ui`]) and before starting another pass
+    /// that could change the viewport. The returned authority is cloneable and remains tied to
+    /// this exact completed-pass generation even after this [`Context`] advances.
+    ///
+    /// The capture includes the completed widgets and scroll records together with finalized area
+    /// order and visibility, layer transforms, modal state, and interaction radius. Queries on the
+    /// returned authority never read this [`Context`] again.
+    ///
+    /// Returns `None` when the viewport is unknown or has not completed a pass.
+    #[must_use]
+    pub fn capture_completed_pass_hit_authority(
+        &self,
+        viewport_id: ViewportId,
+    ) -> Option<crate::CompletedPassHitAuthority> {
+        self.read(|ctx| {
+            let viewport = ctx.viewports.get(&viewport_id)?;
+            let cumulative_pass_nr = viewport.repaint.cumulative_pass_nr;
+            if cumulative_pass_nr == 0 {
+                return None;
+            }
+
+            Some(crate::CompletedPassHitAuthority::new(
+                cumulative_pass_nr,
+                viewport.prev_pass.widgets.clone(),
+                viewport.prev_pass.scroll_hits.clone(),
+                ctx.memory.areas_for(viewport_id)?.clone(),
+                ctx.memory.to_global.clone(),
+                ctx.memory.options.style().interaction.interact_radius,
+                ctx.memory.top_modal_layer_for(viewport_id),
+            ))
+        })
+    }
+
+    /// Hit-tests one point against the widgets from a viewport's last completed pass.
+    ///
+    /// This uses the same layer order, transforms, interaction radius, and
+    /// occlusion rules as egui's normal pointer routing. The result contains
+    /// widget identities only and does not mutate current interaction state.
+    ///
+    /// Returns `None` when the viewport has not completed a pass or the point
+    /// is not finite. `Some` with empty lanes is authoritative evidence that no
+    /// widget in the completed pass owns those lanes at the queried point.
+    #[must_use]
+    pub fn hit_test_last_pass(
+        &self,
+        viewport_id: ViewportId,
+        position: Pos2,
+    ) -> Option<crate::WidgetHitSnapshot> {
+        self.read(|ctx| {
+            let viewport = ctx.viewports.get(&viewport_id)?;
+            crate::hit_test::CompletedPassHitState::new(
+                viewport.repaint.cumulative_pass_nr,
+                &viewport.prev_pass.widgets,
+                &viewport.prev_pass.scroll_hits,
+                ctx.memory.areas_for(viewport_id)?,
+                &ctx.memory.to_global,
+                ctx.memory.options.style().interaction.interact_radius,
+                ctx.memory.top_modal_layer_for(viewport_id),
+            )
+            .hit_test(position)
+        })
+    }
+
+    /// Hit-tests one scroll edge against the final completed pass of a viewport.
+    ///
+    /// Product candidates are registered explicitly with
+    /// [`Ui::register_scroll_hit_candidate`]. Framework [`crate::ScrollArea`]s participate
+    /// automatically and reuse their ordinary wheel direction and saturation rules. The query
+    /// uses exact clipped rectangles and layer occlusion; it does not use pointer proximity or
+    /// mutate egui input state.
+    ///
+    /// `presented_candidates` must contain only identities bound to the exact presented output
+    /// being queried. An unrecognized frontmost candidate and a framework scroll receiver both
+    /// produce [`crate::WidgetScrollHit::Blocked`].
+    ///
+    /// Returns `None` when the viewport has not completed a pass or the point is not finite.
+    /// Also returns `None` when elastic scrolling depends on the event source, which the
+    /// challenge does not carry. This is unknown delivery, not known-empty or blocked delivery.
+    /// Queries use only completed-pass state and never inspect a later pass's input.
+    /// [`crate::WidgetScrollHit::NoReceiver`] is authoritative known-empty evidence.
+    #[must_use]
+    pub fn scroll_hit_test_last_pass(
+        &self,
+        viewport_id: ViewportId,
+        position: Pos2,
+        presented_candidates: &[crate::WidgetHitIdentity],
+        challenge: crate::WidgetScrollHitChallenge,
+    ) -> Option<crate::WidgetScrollHitSnapshot> {
+        self.read(|ctx| {
+            let viewport = ctx.viewports.get(&viewport_id)?;
+            crate::hit_test::CompletedPassHitState::new(
+                viewport.repaint.cumulative_pass_nr,
+                &viewport.prev_pass.widgets,
+                &viewport.prev_pass.scroll_hits,
+                ctx.memory.areas_for(viewport_id)?,
+                &ctx.memory.to_global,
+                ctx.memory.options.style().interaction.interact_radius,
+                ctx.memory.top_modal_layer_for(viewport_id),
+            )
+            .scroll_hit_test(position, presented_candidates, challenge)
+        })
+    }
+
     /// Do all interaction for an existing widget, without (re-)registering it.
     pub(crate) fn get_response(&self, widget_rect: WidgetRect) -> Response {
         use response::Flags;
@@ -5017,9 +5122,1053 @@ fn flatten_labelled_by(nodes: &mut [(accesskit::NodeId, accesskit::Node)]) {
 
 #[cfg(test)]
 mod test {
-    use crate::{FontDefinitions, Panel};
+    use crate::{
+        Area, FontDefinitions, Id, LayerId, Order, Panel, Pos2, RawInput, Rect, ScrollArea, Sense,
+        UiBuilder, Vec2, ViewportId, WidgetScrollDelta, WidgetScrollHit, WidgetScrollHitChallenge,
+        vec2,
+    };
 
     use super::Context;
+
+    fn test_input() -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(128.0))),
+            ..Default::default()
+        }
+    }
+
+    fn scroll_delta(x: f64, y: f64) -> WidgetScrollDelta {
+        WidgetScrollDelta::new(x, y).expect("test scroll deltas are finite")
+    }
+
+    fn spatial_scroll(x: f64, y: f64) -> WidgetScrollHitChallenge {
+        WidgetScrollHitChallenge::Spatial {
+            projected_delta: Some(scroll_delta(x, y)),
+        }
+    }
+
+    fn show_test_area(ctx: &Context, id: Id, position: Pos2, size: Vec2, interactable: bool) {
+        let _ = Area::new(id)
+            .order(Order::Middle)
+            .fixed_pos(position)
+            .default_size(size)
+            .interactable(interactable)
+            .show(ctx, |ui| ui.set_min_size(size));
+    }
+
+    #[test]
+    fn last_pass_hit_test_distinguishes_unknown_from_known_empty() {
+        let ctx = Context::default();
+
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, Pos2::new(16.0, 16.0)),
+            None
+        );
+
+        let output = ctx.run_ui(test_input(), |_| {});
+        output.drop_without_applying_deltas();
+
+        let snapshot = ctx
+            .hit_test_last_pass(ViewportId::ROOT, Pos2::new(16.0, 16.0))
+            .expect("the root viewport completed one pass");
+        assert_eq!(snapshot.cumulative_pass_nr(), 1);
+        assert_eq!(snapshot.click(), None);
+        assert_eq!(snapshot.drag(), None);
+        assert_eq!(snapshot.contains_pointer(), None);
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, Pos2::new(f32::NAN, 0.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn last_pass_hit_test_uses_the_final_multipass_widgets() {
+        let ctx = Context::default();
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+
+        let first_id = Id::unique("first-pass-widget");
+        let final_id = Id::unique("final-pass-widget");
+        let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(32.0));
+        let mut pass = 0;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let id = if pass == 0 { first_id } else { final_id };
+            let _ = ui.interact(rect, id, Sense::click_and_drag());
+            if pass == 0 {
+                ui.request_discard("verify completed-pass hit testing");
+            }
+            pass += 1;
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(pass, 2);
+        let snapshot = ctx
+            .hit_test_last_pass(ViewportId::ROOT, rect.center())
+            .expect("the final pass completed");
+        assert_eq!(snapshot.cumulative_pass_nr(), 2);
+        let click = snapshot.click().expect("the final widget receives clicks");
+        let drag = snapshot.drag().expect("the final widget receives drags");
+        assert_eq!(click.id(), final_id);
+        assert_eq!(drag.id(), final_id);
+        assert_eq!(click.layer_id(), LayerId::background());
+        assert_eq!(drag.layer_id(), LayerId::background());
+        assert_ne!(click.id(), first_id);
+    }
+
+    #[test]
+    fn completed_pass_hit_authority_captures_the_terminal_multipass() {
+        let ctx = Context::default();
+        assert!(
+            ctx.capture_completed_pass_hit_authority(ViewportId::ROOT)
+                .is_none()
+        );
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+
+        let first_id = Id::unique("first-pass-authority-widget");
+        let final_id = Id::unique("final-pass-authority-widget");
+        let first_scroll_id = Id::unique("first-pass-authority-scroll");
+        let final_scroll_id = Id::unique("final-pass-authority-scroll");
+        let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(32.0));
+        let mut pass = 0;
+        let mut final_candidate = None;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let (widget_id, scroll_id) = if pass == 0 {
+                (first_id, first_scroll_id)
+            } else {
+                (final_id, final_scroll_id)
+            };
+            let _ = ui.interact(rect, widget_id, Sense::click_and_drag());
+            let candidate = ui.register_scroll_hit_candidate(rect, scroll_id);
+            if pass == 0 {
+                ui.request_discard("capture only the terminal completed pass");
+            } else {
+                final_candidate = Some(candidate);
+            }
+            pass += 1;
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(pass, 2);
+        let final_candidate = final_candidate.expect("the terminal pass registered a candidate");
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .expect("the terminal pass can be captured");
+        let cloned_authority = authority.clone();
+        assert_eq!(authority.cumulative_pass_nr(), 2);
+
+        let point_hit = authority
+            .hit_test(rect.center())
+            .expect("the point is finite");
+        assert_eq!(point_hit.cumulative_pass_nr(), 2);
+        assert_eq!(point_hit.click().map(|hit| hit.id()), Some(final_id));
+        assert_eq!(point_hit.drag().map(|hit| hit.id()), Some(final_id));
+        assert_ne!(point_hit.click().map(|hit| hit.id()), Some(first_id));
+
+        let spatial = authority
+            .scroll_hit_test(rect.center(), &[final_candidate], spatial_scroll(0.0, -1.0))
+            .expect("the point is finite");
+        assert_eq!(spatial.hit(), WidgetScrollHit::Candidate(final_candidate));
+
+        let locked = cloned_authority
+            .scroll_hit_test(
+                rect.center(),
+                &[final_candidate],
+                WidgetScrollHitChallenge::Locked {
+                    receiver: final_candidate,
+                    projected_delta: Some(scroll_delta(0.0, -1.0)),
+                },
+            )
+            .expect("the point is finite");
+        assert_eq!(locked.hit(), WidgetScrollHit::Candidate(final_candidate));
+        assert_eq!(authority.hit_test(Pos2::new(f32::NAN, 0.0)), None);
+    }
+
+    #[test]
+    fn completed_pass_hit_authority_does_not_read_a_later_pass() {
+        let ctx = Context::default();
+        let old_widget_id = Id::unique("retained-authority-old-widget");
+        let new_widget_id = Id::unique("retained-authority-new-widget");
+        let old_scroll_id = Id::unique("retained-authority-old-scroll");
+        let new_scroll_id = Id::unique("retained-authority-new-scroll");
+        let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(32.0));
+        let mut old_candidate = None;
+
+        let old_output = ctx.run_ui(test_input(), |ui| {
+            let _ = ui.interact(rect, old_widget_id, Sense::click_and_drag());
+            old_candidate = Some(ui.register_scroll_hit_candidate(rect, old_scroll_id));
+        });
+        old_output.drop_without_applying_deltas();
+        let old_candidate = old_candidate.expect("the old pass registered a candidate");
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .expect("the old pass can be captured");
+
+        let mut new_candidate = None;
+        let new_output = ctx.run_ui(test_input(), |ui| {
+            let _ = ui.interact(rect, new_widget_id, Sense::click_and_drag());
+            new_candidate = Some(ui.register_scroll_hit_candidate(rect, new_scroll_id));
+        });
+        new_output.drop_without_applying_deltas();
+        let new_candidate = new_candidate.expect("the new pass registered a candidate");
+
+        let live_hit = ctx
+            .hit_test_last_pass(ViewportId::ROOT, rect.center())
+            .expect("the new pass completed");
+        assert_eq!(live_hit.cumulative_pass_nr(), 2);
+        assert_eq!(live_hit.click().map(|hit| hit.id()), Some(new_widget_id));
+
+        let frozen_hit = authority
+            .hit_test(rect.center())
+            .expect("the point is finite");
+        assert_eq!(frozen_hit.cumulative_pass_nr(), 1);
+        assert_eq!(frozen_hit.click().map(|hit| hit.id()), Some(old_widget_id));
+
+        let live_scroll = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                rect.center(),
+                &[new_candidate],
+                spatial_scroll(0.0, -1.0),
+            )
+            .expect("the new pass completed");
+        assert_eq!(live_scroll.hit(), WidgetScrollHit::Candidate(new_candidate));
+
+        let frozen_scroll = authority
+            .scroll_hit_test(
+                rect.center(),
+                &[old_candidate],
+                WidgetScrollHitChallenge::Locked {
+                    receiver: old_candidate,
+                    projected_delta: Some(scroll_delta(0.0, -1.0)),
+                },
+            )
+            .expect("the point is finite");
+        assert_eq!(
+            frozen_scroll.hit(),
+            WidgetScrollHit::Candidate(old_candidate)
+        );
+    }
+
+    #[test]
+    fn completed_pass_hit_authority_freezes_transform_and_interaction_radius() {
+        let ctx = Context::default();
+        ctx.global_style_mut(|style| style.interaction.interact_radius = 8.0);
+
+        let widget_id = Id::unique("frozen-transform-and-radius-widget");
+        let scroll_id = Id::unique("frozen-transform-scroll");
+        let rect = Rect::from_min_size(Pos2::new(16.0, 16.0), Vec2::splat(16.0));
+        let mut candidate = None;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let _ = ui.interact(rect, widget_id, Sense::click());
+            candidate = Some(ui.register_scroll_hit_candidate(rect, scroll_id));
+        });
+        output.drop_without_applying_deltas();
+        let candidate = candidate.expect("the pass registered a candidate");
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .expect("the pass can be captured");
+
+        let nearby = Pos2::new(rect.right() + 4.0, rect.center().y);
+        assert_eq!(
+            authority
+                .hit_test(nearby)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(widget_id)
+        );
+
+        ctx.global_style_mut(|style| style.interaction.interact_radius = 0.0);
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, nearby)
+                .and_then(|hit| hit.click()),
+            None
+        );
+        assert_eq!(
+            authority
+                .hit_test(nearby)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(widget_id)
+        );
+
+        ctx.set_transform_layer(
+            LayerId::background(),
+            emath::TSTransform::from_translation(vec2(48.0, 0.0)),
+        );
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, rect.center())
+                .and_then(|hit| hit.click()),
+            None
+        );
+        assert_eq!(
+            authority
+                .hit_test(rect.center())
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(widget_id)
+        );
+        assert_eq!(
+            ctx.scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                rect.center(),
+                &[candidate],
+                spatial_scroll(0.0, -1.0),
+            )
+            .map(|hit| hit.hit()),
+            Some(WidgetScrollHit::NoReceiver)
+        );
+        assert_eq!(
+            authority
+                .scroll_hit_test(rect.center(), &[candidate], spatial_scroll(0.0, -1.0),)
+                .map(|hit| hit.hit()),
+            Some(WidgetScrollHit::Candidate(candidate))
+        );
+    }
+
+    #[test]
+    fn completed_pass_hit_authority_freezes_area_interactivity_and_order() {
+        let ctx = Context::default();
+        let back_id = Id::unique("frozen-area-order-back");
+        let front_id = Id::unique("frozen-area-order-front");
+        let back_layer = LayerId::new(Order::Middle, back_id);
+        let position = Pos2::new(16.0, 16.0);
+        let size = Vec2::splat(32.0);
+        let point = position + 0.5 * size;
+        let back_move_id = back_id.with("move");
+        let front_move_id = front_id.with("move");
+
+        let output = ctx.run_ui(test_input(), |ui| {
+            show_test_area(ui.ctx(), back_id, position, size, true);
+            show_test_area(ui.ctx(), front_id, position, size, true);
+        });
+        output.drop_without_applying_deltas();
+        let output = ctx.run_ui(test_input(), |ui| {
+            show_test_area(ui.ctx(), back_id, position, size, true);
+            show_test_area(ui.ctx(), front_id, position, size, true);
+        });
+        output.drop_without_applying_deltas();
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .expect("the pass can be captured");
+        assert_eq!(
+            authority
+                .hit_test(point)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(front_move_id)
+        );
+
+        ctx.memory_mut(|memory| {
+            memory
+                .areas_mut()
+                .get_mut(front_id)
+                .expect("the front area has state")
+                .interactable = false;
+        });
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, point)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(back_move_id)
+        );
+        assert_eq!(
+            authority
+                .hit_test(point)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(front_move_id)
+        );
+
+        ctx.memory_mut(|memory| {
+            memory
+                .areas_mut()
+                .get_mut(front_id)
+                .expect("the front area has state")
+                .interactable = true;
+        });
+        let output = ctx.run_ui(test_input(), |ui| {
+            show_test_area(ui.ctx(), back_id, position, size, true);
+            show_test_area(ui.ctx(), front_id, position, size, true);
+            ui.ctx().move_to_top(back_layer);
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(
+            ctx.hit_test_last_pass(ViewportId::ROOT, point)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(back_move_id)
+        );
+        assert_eq!(
+            authority
+                .hit_test(point)
+                .and_then(|hit| hit.click())
+                .map(|hit| hit.id()),
+            Some(front_move_id)
+        );
+    }
+
+    #[test]
+    fn completed_pass_hit_authority_freezes_modal_scroll_occlusion() {
+        let ctx = Context::default();
+        let receiver_area_id = Id::unique("frozen-modal-scroll-receiver-area");
+        let receiver_id = Id::unique("frozen-modal-scroll-receiver");
+        let modal_id = Id::unique("frozen-modal-scroll-modal");
+        let modal_layer = LayerId::new(Order::Middle, modal_id);
+        let receiver_position = Pos2::new(8.0, 8.0);
+        let modal_position = Pos2::new(80.0, 80.0);
+        let size = Vec2::splat(32.0);
+        let mut first_candidate = None;
+        let mut first_rect = Rect::NOTHING;
+
+        let output = ctx.run_ui(test_input(), |ui| {
+            let _ = Area::new(receiver_area_id)
+                .order(Order::Middle)
+                .fixed_pos(receiver_position)
+                .default_size(size)
+                .show(ui.ctx(), |ui| ui.set_min_size(size));
+            show_test_area(ui.ctx(), modal_id, modal_position, size, true);
+        });
+        output.drop_without_applying_deltas();
+
+        let output = ctx.run_ui(test_input(), |ui| {
+            let _ = Area::new(receiver_area_id)
+                .order(Order::Middle)
+                .fixed_pos(receiver_position)
+                .default_size(size)
+                .show(ui.ctx(), |ui| {
+                    let rect = Rect::from_min_size(ui.cursor().min, size);
+                    first_rect = rect;
+                    first_candidate = Some(ui.register_scroll_hit_candidate(rect, receiver_id));
+                    ui.advance_cursor_after_rect(rect);
+                });
+            show_test_area(ui.ctx(), modal_id, modal_position, size, true);
+            ui.ctx()
+                .memory_mut(|memory| memory.set_modal_layer(modal_layer));
+        });
+        output.drop_without_applying_deltas();
+        let first_candidate = first_candidate.expect("the pass registered a candidate");
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .expect("the pass can be captured");
+        let point = first_rect.center();
+        assert_eq!(
+            authority
+                .scroll_hit_test(point, &[first_candidate], spatial_scroll(0.0, -1.0),)
+                .map(|hit| hit.hit()),
+            Some(WidgetScrollHit::Blocked)
+        );
+
+        let mut second_candidate = None;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let _ = Area::new(receiver_area_id)
+                .order(Order::Middle)
+                .fixed_pos(receiver_position)
+                .default_size(size)
+                .show(ui.ctx(), |ui| {
+                    let rect = Rect::from_min_size(ui.cursor().min, size);
+                    second_candidate = Some(ui.register_scroll_hit_candidate(rect, receiver_id));
+                    ui.advance_cursor_after_rect(rect);
+                });
+            show_test_area(ui.ctx(), modal_id, modal_position, size, true);
+        });
+        output.drop_without_applying_deltas();
+        let second_candidate = second_candidate.expect("the later pass registered a candidate");
+        assert_eq!(first_candidate, second_candidate);
+
+        assert_eq!(
+            ctx.scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                point,
+                &[second_candidate],
+                spatial_scroll(0.0, -1.0),
+            )
+            .map(|hit| hit.hit()),
+            Some(WidgetScrollHit::Candidate(second_candidate))
+        );
+        assert_eq!(
+            authority
+                .scroll_hit_test(point, &[first_candidate], spatial_scroll(0.0, -1.0),)
+                .map(|hit| hit.hit()),
+            Some(WidgetScrollHit::Blocked)
+        );
+    }
+
+    #[test]
+    fn last_pass_scroll_hit_distinguishes_unknown_from_known_empty() {
+        let ctx = Context::default();
+        let point = Pos2::new(16.0, 16.0);
+        let challenge = spatial_scroll(0.0, -1.0);
+
+        assert_eq!(
+            ctx.scroll_hit_test_last_pass(ViewportId::ROOT, point, &[], challenge),
+            None
+        );
+
+        let output = ctx.run_ui(test_input(), |_| {});
+        output.drop_without_applying_deltas();
+
+        let snapshot = ctx
+            .scroll_hit_test_last_pass(ViewportId::ROOT, point, &[], challenge)
+            .expect("the root viewport completed one pass");
+        assert_eq!(snapshot.cumulative_pass_nr(), 1);
+        assert_eq!(snapshot.hit(), WidgetScrollHit::NoReceiver);
+        assert_eq!(
+            ctx.scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                Pos2::new(f32::NAN, 0.0),
+                &[],
+                challenge,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn last_pass_scroll_hit_uses_the_final_multipass_candidates() {
+        let ctx = Context::default();
+        ctx.options_mut(|options| options.max_passes = 2.try_into().unwrap());
+
+        let first_id = Id::unique("first-pass-scroll-candidate");
+        let final_id = Id::unique("final-pass-scroll-candidate");
+        let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(32.0));
+        let mut pass = 0;
+        let mut final_candidate = None;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let id = if pass == 0 { first_id } else { final_id };
+            let candidate = ui.register_scroll_hit_candidate(rect, id);
+            if pass == 1 {
+                final_candidate = Some(candidate);
+            }
+            if pass == 0 {
+                ui.request_discard("verify completed-pass scroll hit testing");
+            }
+            pass += 1;
+        });
+        output.drop_without_applying_deltas();
+
+        assert_eq!(pass, 2);
+        let final_candidate = final_candidate.expect("the final pass registered a candidate");
+        let snapshot = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                rect.center(),
+                &[final_candidate],
+                spatial_scroll(0.0, -1.0),
+            )
+            .expect("the final pass completed");
+        assert_eq!(snapshot.cumulative_pass_nr(), 2);
+        assert_eq!(snapshot.hit(), WidgetScrollHit::Candidate(final_candidate));
+        assert_eq!(final_candidate.id(), final_id);
+        assert_ne!(final_candidate.id(), first_id);
+
+        let ordinary_hit = ctx
+            .hit_test_last_pass(ViewportId::ROOT, rect.center())
+            .expect("the final pass completed");
+        assert_eq!(ordinary_hit.click(), None);
+        assert_eq!(ordinary_hit.drag(), None);
+        assert_eq!(ordinary_hit.contains_pointer(), None);
+
+        let just_outside = Pos2::new(rect.right() + 1.0, rect.center().y);
+        let outside_hit = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                just_outside,
+                &[final_candidate],
+                spatial_scroll(0.0, -1.0),
+            )
+            .expect("the final pass completed");
+        assert_eq!(outside_hit.hit(), WidgetScrollHit::NoReceiver);
+    }
+
+    #[test]
+    fn nested_scroll_hit_respects_direction_and_saturation() {
+        let ctx = Context::default();
+        let mut inner_rect = Rect::NOTHING;
+        let output = ctx.run_ui(test_input(), |ui| {
+            ui.style_mut().always_scroll_the_only_direction = false;
+            ui.spacing_mut().scroll.kinetic.rubber_band = false;
+            let outer = ScrollArea::vertical()
+                .id_salt("outer-scroll-hit")
+                .max_height(96.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let inner = ScrollArea::horizontal()
+                        .id_salt("inner-scroll-hit")
+                        .max_width(80.0)
+                        .max_height(32.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_size(Vec2::new(240.0, 24.0));
+                        });
+                    inner_rect = inner.inner_rect;
+                    ui.add_space(120.0);
+                });
+            assert_eq!(outer.state.clamped_offset().y, 0.0);
+        });
+        output.drop_without_applying_deltas();
+
+        let point = inner_rect.center();
+        let horizontal = ctx
+            .scroll_hit_test_last_pass(ViewportId::ROOT, point, &[], spatial_scroll(-1.0, 0.0))
+            .expect("the final pass completed");
+        assert_eq!(horizontal.hit(), WidgetScrollHit::Blocked);
+
+        let saturated_up = ctx
+            .scroll_hit_test_last_pass(ViewportId::ROOT, point, &[], spatial_scroll(0.0, 1.0))
+            .expect("the final pass completed");
+        assert_eq!(saturated_up.hit(), WidgetScrollHit::NoReceiver);
+
+        let down = ctx
+            .scroll_hit_test_last_pass(ViewportId::ROOT, point, &[], spatial_scroll(0.0, -1.0))
+            .expect("the final pass completed");
+        assert_eq!(down.hit(), WidgetScrollHit::Blocked);
+    }
+
+    #[test]
+    fn smooth_scroll_begin_is_blocked_by_any_scroll_area_capacity() {
+        let ctx = Context::default();
+        let mut scroll_rect = Rect::NOTHING;
+        let output = ctx.run_ui(test_input(), |ui| {
+            let scroll = ScrollArea::vertical()
+                .id_salt("smooth-begin-scroll-hit")
+                .max_height(64.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| ui.set_min_height(192.0));
+            scroll_rect = scroll.inner_rect;
+        });
+        output.drop_without_applying_deltas();
+
+        let snapshot = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                scroll_rect.center(),
+                &[],
+                WidgetScrollHitChallenge::Spatial {
+                    projected_delta: None,
+                },
+            )
+            .expect("the final pass completed");
+        assert_eq!(snapshot.hit(), WidgetScrollHit::Blocked);
+    }
+
+    fn scroll_authority_input(
+        point: Pos2,
+        delta: f32,
+        source: crate::MouseWheelSource,
+    ) -> RawInput {
+        let mut input = test_input();
+        input.events.push(crate::Event::PointerMoved(point));
+        for (phase, delta) in [
+            (crate::TouchPhase::Start, 0.0),
+            (crate::TouchPhase::Move, delta),
+        ] {
+            input.events.push(crate::Event::MouseWheel {
+                unit: crate::MouseWheelUnit::Point,
+                delta: vec2(0.0, delta),
+                phase,
+                source,
+                modifiers: Default::default(),
+            });
+        }
+        input
+    }
+
+    fn scroll_authority_frame(
+        ctx: &Context,
+        input: RawInput,
+        initial_offset: Option<f32>,
+        nested: bool,
+    ) -> (Rect, crate::scroll_area::State) {
+        let mut result = None;
+        let output = ctx.run_ui(input, |ui| {
+            let mut show_scroll = |ui: &mut crate::Ui| {
+                let mut scroll = ScrollArea::vertical()
+                    .id_salt("elastic-scroll-authority")
+                    .max_height(64.0)
+                    .auto_shrink(false)
+                    .scroll_bar_visibility(crate::scroll_area::ScrollBarVisibility::AlwaysHidden);
+                if let Some(offset) = initial_offset {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                let scroll = scroll.show(ui, |ui| ui.set_min_height(192.0));
+                result = Some((scroll.inner_rect, scroll.state));
+            };
+            if nested {
+                // Keep a real scrolling ancestor, but leave wheel consumption to the inner area.
+                ScrollArea::vertical()
+                    .id_salt("elastic-scroll-ancestor")
+                    .max_height(96.0)
+                    .auto_shrink(false)
+                    .scroll_source(crate::scroll_area::ScrollSource::NONE)
+                    .show(ui, |ui| {
+                        show_scroll(ui);
+                        ui.set_min_height(256.0);
+                    });
+            } else {
+                show_scroll(ui);
+            }
+        });
+        output.drop_without_applying_deltas();
+        result.expect("the real scroll area completed a pass")
+    }
+
+    #[test]
+    fn elastic_scroll_authority_is_unknown_at_top_and_bottom() {
+        use crate::MouseWheelSource::{Trackpad, Unknown, Wheel};
+
+        for (offset, delta) in [(0.0, 10.0), (128.0, -10.0)] {
+            for rubber_band in [false, true] {
+                for source in [Wheel, Unknown, Trackpad] {
+                    let ctx = Context::default();
+                    ctx.global_style_mut(|style| {
+                        style.spacing.scroll.kinetic.rubber_band = rubber_band
+                    });
+                    let mut rect = Rect::NOTHING;
+                    for _ in 0..2 {
+                        (rect, _) = scroll_authority_frame(&ctx, test_input(), Some(offset), false);
+                    }
+                    let authority = ctx
+                        .capture_completed_pass_hit_authority(ViewportId::ROOT)
+                        .unwrap();
+                    let query = spatial_scroll(0.0, f64::from(delta));
+                    let hit = authority.scroll_hit_test(rect.center(), &[], query);
+                    if rubber_band {
+                        assert_eq!(hit, None, "source is absent from the challenge");
+                    } else {
+                        assert_eq!(hit.unwrap().hit(), WidgetScrollHit::NoReceiver);
+                    }
+                    assert_eq!(
+                        authority
+                            .scroll_hit_test(rect.center(), &[], spatial_scroll(0.0, 0.0))
+                            .unwrap()
+                            .hit(),
+                        WidgetScrollHit::NoReceiver,
+                        "elasticity does not consume a zero delta"
+                    );
+
+                    let (_, state) = scroll_authority_frame(
+                        &ctx,
+                        scroll_authority_input(rect.center(), delta, source),
+                        None,
+                        false,
+                    );
+                    let consumed = rubber_band && source == Trackpad;
+                    assert_eq!(
+                        ctx.input(|input| input.smooth_scroll_delta().y),
+                        if consumed { 0.0 } else { delta }
+                    );
+                    assert_eq!(state.clamped_offset().y, offset);
+                    if consumed {
+                        assert!(state.overscroll().y * delta < 0.0);
+                    } else {
+                        assert_eq!(state.unclamped_offset().y, offset);
+                    }
+                    assert_eq!(
+                        authority.scroll_hit_test(rect.center(), &[], query),
+                        hit,
+                        "later source-specific input cannot change frozen authority"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_scroll_authority_distinguishes_chaining_from_elastic_overscroll() {
+        use crate::MouseWheelSource::Trackpad;
+
+        for offset in [0.0, 5.0] {
+            let ctx = Context::default();
+            let mut rect = Rect::NOTHING;
+            for _ in 0..2 {
+                (rect, _) = scroll_authority_frame(&ctx, test_input(), Some(offset), true);
+            }
+            let query = spatial_scroll(0.0, 10.0);
+            let before = ctx
+                .capture_completed_pass_hit_authority(ViewportId::ROOT)
+                .unwrap();
+            assert_eq!(
+                before
+                    .scroll_hit_test(rect.center(), &[], query)
+                    .unwrap()
+                    .hit(),
+                if offset == 0.0 {
+                    WidgetScrollHit::NoReceiver
+                } else {
+                    WidgetScrollHit::Blocked
+                }
+            );
+
+            let (_, state) = scroll_authority_frame(
+                &ctx,
+                scroll_authority_input(rect.center(), 10.0, Trackpad),
+                None,
+                true,
+            );
+            let overscrolled = offset > 0.0;
+            assert_eq!(state.unclamped_offset().y < 0.0, overscrolled);
+            assert_eq!(
+                ctx.input(|input| input.smooth_scroll_delta().y),
+                if overscrolled { 0.0 } else { 10.0 }
+            );
+            let after = ctx
+                .capture_completed_pass_hit_authority(ViewportId::ROOT)
+                .unwrap();
+            if overscrolled {
+                assert_eq!(after.scroll_hit_test(rect.center(), &[], query), None);
+                let (_, further) = scroll_authority_frame(
+                    &ctx,
+                    scroll_authority_input(rect.center(), 10.0, Trackpad),
+                    None,
+                    true,
+                );
+                assert!(further.unclamped_offset().y < state.unclamped_offset().y);
+                assert_eq!(ctx.input(|input| input.smooth_scroll_delta().y), 0.0);
+                assert_eq!(after.scroll_hit_test(rect.center(), &[], query), None);
+            } else {
+                assert_eq!(
+                    after
+                        .scroll_hit_test(rect.center(), &[], query)
+                        .unwrap()
+                        .hit(),
+                    WidgetScrollHit::NoReceiver
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn elastic_scroll_authority_freezes_momentum_reservation_after_settling() {
+        use crate::MouseWheelSource::Momentum;
+
+        let ctx = Context::default();
+        let mut rect = Rect::NOTHING;
+        for _ in 0..2 {
+            (rect, _) = scroll_authority_frame(&ctx, test_input(), Some(5.0), true);
+        }
+        let (_, mut state) = scroll_authority_frame(
+            &ctx,
+            scroll_authority_input(rect.center(), 10.0, Momentum),
+            None,
+            true,
+        );
+        assert_eq!(state.unclamped_offset().y, 0.0);
+        assert!(state.velocity().y < 0.0);
+        assert_eq!(ctx.input(|input| input.smooth_scroll_delta().y), 0.0);
+
+        // Keep the momentum source active while the spring returns to rest.
+        for _ in 0..120 {
+            (_, state) = scroll_authority_frame(
+                &ctx,
+                scroll_authority_input(rect.center(), 0.0, Momentum),
+                None,
+                true,
+            );
+            if state.unclamped_offset().y == 0.0 && state.velocity().y == 0.0 {
+                break;
+            }
+        }
+        assert_eq!(state.unclamped_offset().y, 0.0);
+        assert_eq!(state.velocity().y, 0.0);
+        let authority = ctx
+            .capture_completed_pass_hit_authority(ViewportId::ROOT)
+            .unwrap();
+        assert_eq!(
+            authority.scroll_hit_test(rect.center(), &[], spatial_scroll(0.0, 10.0)),
+            None
+        );
+
+        let (_, swallowed) = scroll_authority_frame(
+            &ctx,
+            scroll_authority_input(rect.center(), 10.0, Momentum),
+            None,
+            true,
+        );
+        assert_eq!(swallowed.unclamped_offset(), state.unclamped_offset());
+        assert_eq!(swallowed.velocity(), state.velocity());
+        assert_eq!(
+            ctx.input(|input| input.smooth_scroll_delta().y),
+            0.0,
+            "consumption need not move the offset"
+        );
+    }
+
+    #[test]
+    fn elastic_scroll_authority_preserves_candidate_order_and_frozen_state() {
+        for candidate_in_front in [false, true] {
+            let ctx = Context::default();
+            let mut candidate = None;
+            let mut rect = Rect::NOTHING;
+            for _ in 0..2 {
+                let output = ctx.run_ui(test_input(), |ui| {
+                    let candidate_rect = ui.max_rect();
+                    let id = Id::unique("elastic-scroll-candidate");
+                    if !candidate_in_front {
+                        candidate = Some(ui.register_scroll_hit_candidate(candidate_rect, id));
+                    }
+                    let scroll = ScrollArea::vertical()
+                        .id_salt("elastic-scroll-authority")
+                        .max_height(64.0)
+                        .auto_shrink(false)
+                        .show(ui, |ui| ui.set_min_height(192.0));
+                    rect = scroll.inner_rect;
+                    if candidate_in_front {
+                        candidate = Some(ui.register_scroll_hit_candidate(candidate_rect, id));
+                    }
+                });
+                output.drop_without_applying_deltas();
+            }
+            let candidate = candidate.unwrap();
+            let authority = ctx
+                .capture_completed_pass_hit_authority(ViewportId::ROOT)
+                .unwrap();
+            if candidate_in_front {
+                assert_eq!(
+                    authority
+                        .scroll_hit_test(rect.center(), &[], spatial_scroll(0.0, 10.0))
+                        .unwrap()
+                        .hit(),
+                    WidgetScrollHit::Blocked,
+                    "an unrecognized frontmost candidate still blocks delivery"
+                );
+            }
+            for challenge in [
+                spatial_scroll(0.0, 10.0),
+                WidgetScrollHitChallenge::Locked {
+                    receiver: candidate,
+                    projected_delta: Some(scroll_delta(0.0, 10.0)),
+                },
+            ] {
+                let hit = authority.scroll_hit_test(rect.center(), &[candidate], challenge);
+                if candidate_in_front {
+                    assert_eq!(hit.unwrap().hit(), WidgetScrollHit::Candidate(candidate));
+                } else {
+                    assert_eq!(
+                        hit, None,
+                        "unknown framework consumption cannot fall through to a candidate"
+                    );
+                }
+            }
+
+            ctx.global_style_mut(|style| style.spacing.scroll.kinetic.rubber_band = false);
+            scroll_authority_frame(&ctx, test_input(), None, false);
+            assert_eq!(
+                ctx.scroll_hit_test_last_pass(
+                    ViewportId::ROOT,
+                    rect.center(),
+                    &[],
+                    spatial_scroll(0.0, 10.0)
+                )
+                .unwrap()
+                .hit(),
+                WidgetScrollHit::NoReceiver
+            );
+            let frozen =
+                authority.scroll_hit_test(rect.center(), &[candidate], spatial_scroll(0.0, 10.0));
+            if candidate_in_front {
+                assert_eq!(frozen.unwrap().hit(), WidgetScrollHit::Candidate(candidate));
+            } else {
+                assert_eq!(frozen, None);
+            }
+        }
+    }
+
+    #[test]
+    fn elastic_scroll_authority_keeps_non_consuming_areas_known_empty() {
+        use crate::MouseWheelSource::Trackpad;
+
+        for (height, multiplier, source) in [
+            (32.0, 1.0, crate::scroll_area::ScrollSource::MOUSE_WHEEL),
+            (192.0, 0.0, crate::scroll_area::ScrollSource::MOUSE_WHEEL),
+            (192.0, 1.0, crate::scroll_area::ScrollSource::NONE),
+        ] {
+            let ctx = Context::default();
+            let mut rect = Rect::NOTHING;
+            let mut show = |input| {
+                let output = ctx.run_ui(input, |ui| {
+                    let scroll = ScrollArea::vertical()
+                        .id_salt("non-consuming-scroll-authority")
+                        .max_height(64.0)
+                        .auto_shrink(false)
+                        .wheel_scroll_multiplier(Vec2::splat(multiplier))
+                        .scroll_source(source)
+                        .show(ui, |ui| ui.set_min_height(height));
+                    rect = scroll.inner_rect;
+                    assert_eq!(scroll.state.unclamped_offset().y, 0.0);
+                });
+                output.drop_without_applying_deltas();
+                rect
+            };
+            show(test_input());
+            let point = show(test_input()).center();
+            let authority = ctx
+                .capture_completed_pass_hit_authority(ViewportId::ROOT)
+                .unwrap();
+            assert_eq!(
+                authority
+                    .scroll_hit_test(point, &[], spatial_scroll(0.0, 10.0))
+                    .unwrap()
+                    .hit(),
+                WidgetScrollHit::NoReceiver
+            );
+            show(scroll_authority_input(point, 10.0, Trackpad));
+            assert_eq!(ctx.input(|input| input.smooth_scroll_delta().y), 10.0);
+        }
+    }
+
+    #[test]
+    fn locked_scroll_hit_does_not_retarget_and_framework_scroll_blocks() {
+        let ctx = Context::default();
+        let candidate_rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::splat(32.0));
+        let framework_rect = Rect::from_min_size(Pos2::new(64.0, 8.0), Vec2::new(48.0, 64.0));
+        let locked_id = Id::unique("locked-scroll-candidate");
+        let replacement_id = Id::unique("replacement-scroll-candidate");
+        let mut locked = None;
+        let mut replacement = None;
+        let mut framework_scroll_rect = Rect::NOTHING;
+        let output = ctx.run_ui(test_input(), |ui| {
+            locked = Some(ui.register_scroll_hit_candidate(candidate_rect, locked_id));
+            replacement = Some(ui.register_scroll_hit_candidate(candidate_rect, replacement_id));
+
+            ui.scope_builder(UiBuilder::new().max_rect(framework_rect), |ui| {
+                let scroll = ScrollArea::vertical()
+                    .id_salt("framework-scroll-hit")
+                    .max_height(framework_rect.height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.set_min_height(192.0));
+                framework_scroll_rect = scroll.inner_rect;
+            });
+        });
+        output.drop_without_applying_deltas();
+
+        let locked = locked.expect("locked candidate was registered");
+        let replacement = replacement.expect("replacement candidate was registered");
+        let candidates = [locked, replacement];
+        let challenge = WidgetScrollHitChallenge::Locked {
+            receiver: locked,
+            projected_delta: Some(scroll_delta(0.0, -1.0)),
+        };
+
+        let replacement_hit = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                candidate_rect.center(),
+                &candidates,
+                challenge,
+            )
+            .expect("the final pass completed");
+        assert_eq!(replacement_hit.hit(), WidgetScrollHit::NoReceiver);
+
+        let framework_hit = ctx
+            .scroll_hit_test_last_pass(
+                ViewportId::ROOT,
+                framework_scroll_rect.center(),
+                &candidates,
+                challenge,
+            )
+            .expect("the final pass completed");
+        assert_eq!(framework_hit.hit(), WidgetScrollHit::Blocked);
+    }
 
     #[cfg(debug_assertions)]
     #[test]

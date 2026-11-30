@@ -1249,9 +1249,8 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpi"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
+version = "0.1.1"
+source = "git+https://github.com/Latias94/winit.git?tag=v0.30.13-dockspace.2#1eff9ea6f1397201da6b459445012f4bb42e5283"
 
 [[package]]
 name = "ecolor"
@@ -1261,7 +1260,20 @@ dependencies = [
  "cint",
  "color-hex",
  "document-features",
- "emath",
+ "emath 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "serde",
+]
+
+[[package]]
+name = "ecolor"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31bcbef0d4263a63eb32c4834e5d711613035ce1333468e107d928923e21e6e2"
+dependencies = [
+ "bytemuck",
+ "cint",
+ "color-hex",
+ "emath 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "serde",
 ]
 
@@ -1314,8 +1326,8 @@ dependencies = [
  "backtrace",
  "bitflags 2.13.1",
  "document-features",
- "emath",
- "epaint",
+ "emath 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "epaint 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "itertools 0.15.0",
  "log",
  "nohash-hasher",
@@ -1335,7 +1347,7 @@ dependencies = [
  "bytemuck",
  "document-features",
  "egui",
- "epaint",
+ "epaint 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "log",
  "profiling",
  "thiserror 2.0.20",
@@ -1495,7 +1507,7 @@ name = "egui_system_font_provider"
 version = "0.37.0"
 dependencies = [
  "egui",
- "epaint",
+ "epaint 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "fontique",
  "log",
  "poll-promise",
@@ -1540,6 +1552,17 @@ version = "0.37.0"
 dependencies = [
  "bytemuck",
  "document-features",
+ "mint",
+ "serde",
+]
+
+[[package]]
+name = "emath"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e73ce90f54750be8672c02be0743fe47530e6f251e066f0ee2869b59eb297af5"
+dependencies = [
+ "bytemuck",
  "mint",
  "serde",
 ]
@@ -1650,9 +1673,9 @@ dependencies = [
  "bytemuck",
  "criterion",
  "document-features",
- "ecolor",
- "emath",
- "epaint_default_fonts",
+ "ecolor 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "emath 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "epaint_default_fonts 0.37.0",
  "font-types",
  "harfrust",
  "log",
@@ -1673,8 +1696,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "epaint"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97bac86ae3dde93fc3951e790951caea739ff39a6c89d909cdaf1d9278dbb1bd"
+dependencies = [
+ "ahash",
+ "bytemuck",
+ "ecolor 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "emath 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "epaint_default_fonts 0.37.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "font-types",
+ "harfrust",
+ "log",
+ "nohash-hasher",
+ "parking_lot",
+ "profiling",
+ "rayon",
+ "self_cell",
+ "serde",
+ "skrifa",
+ "smallvec",
+ "unicode-general-category",
+ "unicode-properties",
+ "unicode-segmentation",
+ "vello_cpu",
+]
+
+[[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
+
+[[package]]
+name = "epaint_default_fonts"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "equivalent"
@@ -6007,8 +6064,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
+source = "git+https://github.com/Latias94/winit.git?tag=v0.30.13-dockspace.2#1eff9ea6f1397201da6b459445012f4bb42e5283"
 dependencies = [
  "ahash",
  "android-activity",
@@ -6023,6 +6079,7 @@ dependencies = [
  "core-graphics",
  "cursor-icon",
  "dpi",
+ "gethostname",
  "js-sys",
  "libc",
  "memmap2",

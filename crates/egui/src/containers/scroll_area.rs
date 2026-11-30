@@ -771,6 +771,8 @@ struct Prepared {
     /// not for us to handle so we save it and restore it after this [`ScrollArea`] is done.
     saved_scroll_target: [Option<pass_state::ScrollTarget>; 2],
 
+    scroll_hit_registration: crate::hit_test::WidgetScrollHitRegistration,
+
     /// The response from dragging the background (if enabled)
     background_drag_response: Option<Response>,
 
@@ -818,6 +820,8 @@ impl ScrollArea {
             "ScrollArea",
         );
         let mut state = State::load(&ctx, id).unwrap_or_default();
+        let scroll_hit_registration =
+            ctx.pass_state_mut(|state| state.scroll_hits.reserve_scroll_area(ui.layer_id()));
 
         state.offset.x = offset_x.unwrap_or(state.offset.x);
         state.offset.y = offset_y.unwrap_or(state.offset.y);
@@ -1049,6 +1053,7 @@ impl ScrollArea {
             wheel_scroll_multiplier,
             stick_to_end,
             saved_scroll_target,
+            scroll_hit_registration,
             background_drag_response,
             animated,
             rubber_banding,
@@ -1179,6 +1184,7 @@ impl Prepared {
             wheel_scroll_multiplier,
             stick_to_end,
             saved_scroll_target,
+            scroll_hit_registration,
             background_drag_response,
             animated,
             mut rubber_banding,
@@ -1323,25 +1329,28 @@ impl Prepared {
             && ui.ctx().dragged_id().is_none()
             || is_dragging_background;
 
+        let always_scroll_enabled_direction = ui.style().always_scroll_the_only_direction
+            && direction_enabled[0] != direction_enabled[1];
+        let live_scroll_hit_state = crate::hit_test::ScrollAreaScrollHitState::new(
+            direction_enabled,
+            state.offset,
+            max_offset,
+            wheel_scroll_multiplier,
+            always_scroll_enabled_direction,
+            Vec2b::FALSE,
+        );
+
         if scroll_source.mouse_wheel
             && ui.is_enabled()
             && (ui.rect_contains_pointer(outer_rect) || is_dragging_background)
         {
-            let always_scroll_enabled_direction = ui.style().always_scroll_the_only_direction
-                && direction_enabled[0] != direction_enabled[1];
             let scroll_source = ui.input(|i| i.scroll_source());
 
             for d in 0..2 {
                 if direction_enabled[d] {
                     let scroll_delta = ui.input(|input| {
-                        if always_scroll_enabled_direction {
-                            // no bidirectional scrolling; allow horizontal scrolling without pressing shift
-                            input.smooth_scroll_delta()[0] + input.smooth_scroll_delta()[1]
-                        } else {
-                            input.smooth_scroll_delta()[d]
-                        }
+                        live_scroll_hit_state.live_scroll_delta(input.smooth_scroll_delta(), d)
                     });
-                    let scroll_delta = scroll_delta * wheel_scroll_multiplier[d];
 
                     let physics = AxisPhysics {
                         bounds: scroll_bounds(max_offset[d]), // We know this frame's bounds now
@@ -1694,6 +1703,35 @@ impl Prepared {
         state.show_scroll = show_scroll_this_frame;
         state.content_is_too_large = content_is_too_large;
         state.interact_rect = Some(inner_rect);
+
+        // The next wheel edge has no source in the hit-test challenge. Freeze where a
+        // trackpad or momentum edge can be swallowed even though a mouse wheel would chain.
+        // Use the completed content measurement, which enables elasticity on the next pass.
+        let elastic_may_consume: [bool; 2] = core::array::from_fn(|d| {
+            ui.spacing().scroll.kinetic.rubber_band
+                && content_is_too_large[d]
+                && (!has_scrolling_ancestor
+                    || state.offset[d] < 0.0
+                    || state.offset[d] > max_offset[d].max(0.0)
+                    || state.bounced_this_momentum[d])
+        });
+        let scroll_hit_state = crate::hit_test::ScrollAreaScrollHitState::new(
+            direction_enabled,
+            state.offset,
+            max_offset,
+            wheel_scroll_multiplier,
+            always_scroll_enabled_direction,
+            elastic_may_consume.into(),
+        );
+        let scroll_hit_rect = ui.clip_rect().intersect(outer_rect);
+        ui.ctx().pass_state_mut(|pass_state| {
+            pass_state.scroll_hits.finish_scroll_area(
+                scroll_hit_registration,
+                scroll_hit_rect,
+                scroll_source.mouse_wheel && ui.is_enabled(),
+                scroll_hit_state,
+            );
+        });
 
         state.store(ui.ctx(), id);
 

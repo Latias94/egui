@@ -505,6 +505,10 @@ pub use self::{
     drag_and_drop::DragAndDrop,
     epaint::text::TextWrapMode,
     grid::Grid,
+    hit_test::{
+        CompletedPassHitAuthority, WidgetHitIdentity, WidgetHitSnapshot, WidgetScrollDelta,
+        WidgetScrollHit, WidgetScrollHitChallenge, WidgetScrollHitSnapshot,
+    },
     id::{Id, IdMap, IdSet},
     id_salt::{AsIdSalt, IdSalt, IdSaltMap, IdSaltSet},
     input_state::{InputOptions, InputState, MultiTouchInfo, PointerState, SurrenderFocusOn},

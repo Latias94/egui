@@ -2,7 +2,655 @@ use ahash::HashMap;
 
 use emath::TSTransform;
 
-use crate::{LayerId, Pos2, Sense, WidgetRect, WidgetRects, emath, id::IdSet};
+use crate::{
+    LayerId, Pos2, Rect, Sense, Vec2, Vec2b, WidgetRect, WidgetRects, emath, id::IdSet,
+    memory::Areas,
+};
+
+/// Immutable hit-test authority captured from one completed viewport pass.
+///
+/// This freezes every egui fact used by [`crate::Context::hit_test_last_pass`] and
+/// [`crate::Context::scroll_hit_test_last_pass`]. Later passes may replace widgets, reorder or
+/// disable areas, change layer transforms, or adjust the interaction radius without changing this
+/// authority's answers.
+///
+/// The type intentionally exposes only point and scroll queries. Its retained widget graph, layer
+/// state, transforms, and scroll records remain implementation details.
+#[derive(Clone)]
+pub struct CompletedPassHitAuthority {
+    cumulative_pass_nr: u64,
+    widgets: WidgetRects,
+    scroll_hits: WidgetScrollHitRecords,
+    areas: Areas,
+    layer_to_global: HashMap<LayerId, TSTransform>,
+    interaction_radius: f32,
+    top_modal_layer: Option<LayerId>,
+}
+
+impl core::fmt::Debug for CompletedPassHitAuthority {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("CompletedPassHitAuthority")
+            .field("cumulative_pass_nr", &self.cumulative_pass_nr)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CompletedPassHitAuthority {
+    pub(crate) fn new(
+        cumulative_pass_nr: u64,
+        widgets: WidgetRects,
+        scroll_hits: WidgetScrollHitRecords,
+        areas: Areas,
+        layer_to_global: HashMap<LayerId, TSTransform>,
+        interaction_radius: f32,
+        top_modal_layer: Option<LayerId>,
+    ) -> Self {
+        Self {
+            cumulative_pass_nr,
+            widgets,
+            scroll_hits,
+            areas,
+            layer_to_global,
+            interaction_radius,
+            top_modal_layer,
+        }
+    }
+
+    /// Returns the exact completed-pass generation represented by this authority.
+    #[must_use]
+    pub const fn cumulative_pass_nr(&self) -> u64 {
+        self.cumulative_pass_nr
+    }
+
+    /// Hit-tests one point against the frozen completed pass.
+    ///
+    /// Returns `None` only when the point is not finite. A snapshot with empty lanes is
+    /// authoritative evidence that no widget in this completed pass owns those lanes.
+    #[must_use]
+    pub fn hit_test(&self, position: Pos2) -> Option<WidgetHitSnapshot> {
+        self.as_state().hit_test(position)
+    }
+
+    /// Resolves one scroll edge against the frozen completed pass.
+    ///
+    /// `presented_candidates` must contain only identities bound to the exact product output being
+    /// queried. Framework scroll areas and unrecognized frontmost candidates remain blockers.
+    /// Returns `None` when the point is invalid or the missing event source leaves elastic
+    /// scrolling ambiguous. All scroll state used by this query belongs to the frozen pass.
+    #[must_use]
+    pub fn scroll_hit_test(
+        &self,
+        position: Pos2,
+        presented_candidates: &[WidgetHitIdentity],
+        challenge: WidgetScrollHitChallenge,
+    ) -> Option<WidgetScrollHitSnapshot> {
+        self.as_state()
+            .scroll_hit_test(position, presented_candidates, challenge)
+    }
+
+    fn as_state(&self) -> CompletedPassHitState<'_> {
+        CompletedPassHitState::new(
+            self.cumulative_pass_nr,
+            &self.widgets,
+            &self.scroll_hits,
+            &self.areas,
+            &self.layer_to_global,
+            self.interaction_radius,
+            self.top_modal_layer,
+        )
+    }
+}
+
+pub(crate) struct CompletedPassHitState<'a> {
+    cumulative_pass_nr: u64,
+    widgets: &'a WidgetRects,
+    scroll_hits: &'a WidgetScrollHitRecords,
+    areas: &'a Areas,
+    layer_to_global: &'a HashMap<LayerId, TSTransform>,
+    interaction_radius: f32,
+    top_modal_layer: Option<LayerId>,
+}
+
+impl<'a> CompletedPassHitState<'a> {
+    pub(crate) fn new(
+        cumulative_pass_nr: u64,
+        widgets: &'a WidgetRects,
+        scroll_hits: &'a WidgetScrollHitRecords,
+        areas: &'a Areas,
+        layer_to_global: &'a HashMap<LayerId, TSTransform>,
+        interaction_radius: f32,
+        top_modal_layer: Option<LayerId>,
+    ) -> Self {
+        Self {
+            cumulative_pass_nr,
+            widgets,
+            scroll_hits,
+            areas,
+            layer_to_global,
+            interaction_radius,
+            top_modal_layer,
+        }
+    }
+
+    pub(crate) fn hit_test(&self, position: Pos2) -> Option<WidgetHitSnapshot> {
+        if self.cumulative_pass_nr == 0 || !position.is_finite() {
+            return None;
+        }
+
+        let mut layers: Vec<LayerId> = self
+            .widgets
+            .layer_ids()
+            .filter(|layer_id| self.areas.is_interactable(*layer_id))
+            .collect();
+        layers.sort_by(|&a, &b| self.areas.compare_order(a, b));
+
+        let hits = hit_test(
+            self.widgets,
+            &layers,
+            self.layer_to_global,
+            position,
+            self.interaction_radius,
+        );
+        Some(WidgetHitSnapshot::from_hits(self.cumulative_pass_nr, &hits))
+    }
+
+    pub(crate) fn scroll_hit_test(
+        &self,
+        position: Pos2,
+        presented_candidates: &[WidgetHitIdentity],
+        challenge: WidgetScrollHitChallenge,
+    ) -> Option<WidgetScrollHitSnapshot> {
+        if self.cumulative_pass_nr == 0 || !position.is_finite() {
+            return None;
+        }
+
+        let top_layer = self.layer_id_at(position);
+        let projected_delta = challenge.projected_delta();
+        let mut selected_route = None;
+        let mut eligible_route_was_occluded = false;
+
+        for record in self.scroll_hits.front_to_back() {
+            let layer_id = record.layer_id();
+            if !layer_id.order.allow_interaction() || !self.areas.is_interactable(layer_id) {
+                continue;
+            }
+
+            let to_global = self.layer_to_global.get(&layer_id).copied();
+            if !record.contains_global_position(position, to_global) {
+                continue;
+            }
+            let Some(route) = record.route(projected_delta) else {
+                continue;
+            };
+
+            if top_layer == Some(layer_id) {
+                selected_route = Some(route);
+                break;
+            }
+
+            if let Some(top_layer) = top_layer
+                && matches!(
+                    self.areas.compare_order(layer_id, top_layer),
+                    core::cmp::Ordering::Less
+                )
+            {
+                eligible_route_was_occluded = true;
+            }
+        }
+
+        let hit = match selected_route {
+            Some(WidgetScrollHitRoute::Candidate(candidate)) => {
+                challenge.classify_candidate(candidate, presented_candidates)
+            }
+            Some(WidgetScrollHitRoute::Framework) => WidgetScrollHit::Blocked,
+            // Do not skip a source-dependent framework receiver and admit a candidate behind it.
+            Some(WidgetScrollHitRoute::Unknown) => return None,
+            None if eligible_route_was_occluded => WidgetScrollHit::Blocked,
+            None => WidgetScrollHit::NoReceiver,
+        };
+
+        Some(WidgetScrollHitSnapshot::new(self.cumulative_pass_nr, hit))
+    }
+
+    fn layer_id_at(&self, position: Pos2) -> Option<LayerId> {
+        let layer_id = self.areas.layer_id_at(position, self.layer_to_global)?;
+        if let Some(modal_layer) = self.top_modal_layer
+            && matches!(
+                self.areas.compare_order(layer_id, modal_layer),
+                core::cmp::Ordering::Less
+            )
+        {
+            Some(modal_layer)
+        } else {
+            Some(layer_id)
+        }
+    }
+}
+
+/// Opaque identity of one widget selected by a completed-pass hit test.
+///
+/// The layer is part of the identity so integrations cannot accidentally bind
+/// a result to an identically named widget in another layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WidgetHitIdentity {
+    id: crate::Id,
+    layer_id: LayerId,
+}
+
+impl WidgetHitIdentity {
+    /// Returns the widget id.
+    pub const fn id(self) -> crate::Id {
+        self.id
+    }
+
+    /// Returns the layer containing the widget.
+    pub const fn layer_id(self) -> LayerId {
+        self.layer_id
+    }
+
+    fn from_widget(widget: WidgetRect) -> Self {
+        Self {
+            id: widget.id,
+            layer_id: widget.layer_id,
+        }
+    }
+
+    pub(crate) const fn new(id: crate::Id, layer_id: LayerId) -> Self {
+        Self { id, layer_id }
+    }
+}
+
+/// Opaque top-widget result from one completed-pass hit test.
+///
+/// This records widget identities only. It does not expose the retained widget
+/// graph, layer transforms, or interaction state, and it does not imply that a
+/// pointer button or capture transition occurred.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetHitSnapshot {
+    cumulative_pass_nr: u64,
+    click: Option<WidgetHitIdentity>,
+    drag: Option<WidgetHitIdentity>,
+    contains_pointer: Option<WidgetHitIdentity>,
+}
+
+impl WidgetHitSnapshot {
+    /// Returns the completed-pass generation used for this hit test.
+    pub const fn cumulative_pass_nr(self) -> u64 {
+        self.cumulative_pass_nr
+    }
+
+    /// Returns the widget which would receive a click at the queried point.
+    pub const fn click(self) -> Option<WidgetHitIdentity> {
+        self.click
+    }
+
+    /// Returns the widget which would receive a drag at the queried point.
+    pub const fn drag(self) -> Option<WidgetHitIdentity> {
+        self.drag
+    }
+
+    /// Returns the frontmost widget whose interaction rectangle contains the point.
+    pub const fn contains_pointer(self) -> Option<WidgetHitIdentity> {
+        self.contains_pointer
+    }
+
+    pub(crate) fn from_hits(cumulative_pass_nr: u64, hits: &WidgetHits) -> Self {
+        Self {
+            cumulative_pass_nr,
+            click: hits.click.map(WidgetHitIdentity::from_widget),
+            drag: hits.drag.map(WidgetHitIdentity::from_widget),
+            contains_pointer: hits
+                .contains_pointer
+                .last()
+                .copied()
+                .map(WidgetHitIdentity::from_widget),
+        }
+    }
+}
+
+/// A finite scroll direction projected through the platform modifiers that
+/// apply to one native scroll edge.
+///
+/// The values are used for direction and axis admission only. Their units do
+/// not need to match egui points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WidgetScrollDelta {
+    x: f64,
+    y: f64,
+}
+
+impl WidgetScrollDelta {
+    /// Constructs a projected scroll direction, returning `None` for non-finite input.
+    #[must_use]
+    pub fn new(x: f64, y: f64) -> Option<Self> {
+        if x.is_finite() && y.is_finite() {
+            Some(Self { x, y })
+        } else {
+            None
+        }
+    }
+
+    /// Returns horizontal content movement.
+    #[must_use]
+    pub const fn x(self) -> f64 {
+        self.x
+    }
+
+    /// Returns vertical content movement.
+    #[must_use]
+    pub const fn y(self) -> f64 {
+        self.y
+    }
+}
+
+/// Scroll receiver requirement for one completed-pass hit test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WidgetScrollHitChallenge {
+    /// Resolve the frontmost receiver at the queried point.
+    Spatial {
+        /// Modifier-projected direction, when the edge carries a directional sample.
+        projected_delta: Option<WidgetScrollDelta>,
+    },
+
+    /// Prove that the candidate frozen at sequence start still owns delivery.
+    Locked {
+        /// Exact candidate identity frozen for the sequence.
+        receiver: WidgetHitIdentity,
+        /// Modifier-projected direction, when the edge carries a directional sample.
+        projected_delta: Option<WidgetScrollDelta>,
+    },
+}
+
+impl WidgetScrollHitChallenge {
+    /// Returns the projected direction used for receiver admission.
+    #[must_use]
+    pub const fn projected_delta(self) -> Option<WidgetScrollDelta> {
+        match self {
+            Self::Spatial { projected_delta }
+            | Self::Locked {
+                projected_delta, ..
+            } => projected_delta,
+        }
+    }
+
+    pub(crate) fn classify_candidate(
+        self,
+        candidate: WidgetHitIdentity,
+        presented_candidates: &[WidgetHitIdentity],
+    ) -> WidgetScrollHit {
+        let is_presented = presented_candidates.contains(&candidate);
+        match self {
+            Self::Spatial { .. } => {
+                if is_presented {
+                    WidgetScrollHit::Candidate(candidate)
+                } else {
+                    WidgetScrollHit::Blocked
+                }
+            }
+            Self::Locked { receiver, .. } => {
+                if candidate == receiver {
+                    if is_presented {
+                        WidgetScrollHit::Candidate(candidate)
+                    } else {
+                        WidgetScrollHit::Blocked
+                    }
+                } else if is_presented {
+                    WidgetScrollHit::NoReceiver
+                } else {
+                    WidgetScrollHit::Blocked
+                }
+            }
+        }
+    }
+}
+
+/// Authoritative scroll receiver result from one completed pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidgetScrollHit {
+    /// The frontmost registered product candidate accepted the edge.
+    Candidate(WidgetHitIdentity),
+    /// A framework receiver or an unrecognized candidate blocked product delivery.
+    Blocked,
+    /// No receiver accepted the edge.
+    NoReceiver,
+}
+
+/// Result of a scroll hit test against one viewport's final completed pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetScrollHitSnapshot {
+    cumulative_pass_nr: u64,
+    hit: WidgetScrollHit,
+}
+
+impl WidgetScrollHitSnapshot {
+    /// Returns the completed-pass generation used for this hit test.
+    #[must_use]
+    pub const fn cumulative_pass_nr(self) -> u64 {
+        self.cumulative_pass_nr
+    }
+
+    /// Returns the authoritative receiver result.
+    #[must_use]
+    pub const fn hit(self) -> WidgetScrollHit {
+        self.hit
+    }
+
+    pub(crate) const fn new(cumulative_pass_nr: u64, hit: WidgetScrollHit) -> Self {
+        Self {
+            cumulative_pass_nr,
+            hit,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WidgetScrollHitRegistration(usize);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WidgetScrollHitRoute {
+    Candidate(WidgetHitIdentity),
+    Framework,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WidgetScrollHitRecordKind {
+    Candidate(WidgetHitIdentity),
+    ScrollArea(ScrollAreaScrollHitState),
+    PendingScrollArea,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WidgetScrollHitRecord {
+    layer_id: LayerId,
+    rect: Rect,
+    enabled: bool,
+    kind: WidgetScrollHitRecordKind,
+}
+
+impl WidgetScrollHitRecord {
+    pub(crate) const fn layer_id(self) -> LayerId {
+        self.layer_id
+    }
+
+    pub(crate) fn contains_global_position(
+        self,
+        position: Pos2,
+        layer_to_global: Option<emath::TSTransform>,
+    ) -> bool {
+        let rect = layer_to_global.map_or(self.rect, |to_global| to_global * self.rect);
+        rect.is_positive() && rect.is_finite() && rect.contains(position)
+    }
+
+    pub(crate) fn route(
+        self,
+        projected_delta: Option<WidgetScrollDelta>,
+    ) -> Option<WidgetScrollHitRoute> {
+        if !self.enabled {
+            return None;
+        }
+
+        match self.kind {
+            WidgetScrollHitRecordKind::Candidate(candidate) => {
+                Some(WidgetScrollHitRoute::Candidate(candidate))
+            }
+            WidgetScrollHitRecordKind::ScrollArea(state) => state.route(projected_delta),
+            WidgetScrollHitRecordKind::PendingScrollArea => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WidgetScrollHitRecords {
+    records: Vec<WidgetScrollHitRecord>,
+}
+
+impl WidgetScrollHitRecords {
+    pub(crate) fn register_candidate(
+        &mut self,
+        rect: Rect,
+        candidate: WidgetHitIdentity,
+        enabled: bool,
+    ) {
+        self.records.push(WidgetScrollHitRecord {
+            layer_id: candidate.layer_id(),
+            rect,
+            enabled,
+            kind: WidgetScrollHitRecordKind::Candidate(candidate),
+        });
+    }
+
+    pub(crate) fn reserve_scroll_area(&mut self, layer_id: LayerId) -> WidgetScrollHitRegistration {
+        let registration = WidgetScrollHitRegistration(self.records.len());
+        self.records.push(WidgetScrollHitRecord {
+            layer_id,
+            rect: Rect::NOTHING,
+            enabled: false,
+            kind: WidgetScrollHitRecordKind::PendingScrollArea,
+        });
+        registration
+    }
+
+    pub(crate) fn finish_scroll_area(
+        &mut self,
+        registration: WidgetScrollHitRegistration,
+        rect: Rect,
+        enabled: bool,
+        state: ScrollAreaScrollHitState,
+    ) {
+        debug_assert!(
+            registration.0 < self.records.len(),
+            "scroll-area hit registration must belong to this pass"
+        );
+        let Some(record) = self.records.get_mut(registration.0) else {
+            return;
+        };
+        debug_assert!(
+            matches!(record.kind, WidgetScrollHitRecordKind::PendingScrollArea),
+            "scroll-area hit registration must be completed exactly once"
+        );
+        record.rect = rect;
+        record.enabled = enabled;
+        record.kind = WidgetScrollHitRecordKind::ScrollArea(state);
+    }
+
+    pub(crate) fn front_to_back(&self) -> impl Iterator<Item = WidgetScrollHitRecord> + '_ {
+        self.records.iter().rev().copied()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.records.clear();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScrollAreaScrollHitState {
+    direction_enabled: Vec2b,
+    offset: Vec2,
+    max_offset: Vec2,
+    wheel_scroll_multiplier: Vec2,
+    always_scroll_enabled_direction: bool,
+    /// Axes where an outward trackpad/momentum edge may be consumed without ordinary capacity.
+    elastic_may_consume: Vec2b,
+}
+
+impl ScrollAreaScrollHitState {
+    pub(crate) const fn new(
+        direction_enabled: Vec2b,
+        offset: Vec2,
+        max_offset: Vec2,
+        wheel_scroll_multiplier: Vec2,
+        always_scroll_enabled_direction: bool,
+        elastic_may_consume: Vec2b,
+    ) -> Self {
+        Self {
+            direction_enabled,
+            offset,
+            max_offset,
+            wheel_scroll_multiplier,
+            always_scroll_enabled_direction,
+            elastic_may_consume,
+        }
+    }
+
+    pub(crate) fn live_scroll_delta(self, input_delta: Vec2, axis: usize) -> f32 {
+        let projected_delta = if self.always_scroll_enabled_direction {
+            input_delta.x + input_delta.y
+        } else {
+            input_delta[axis]
+        };
+        projected_delta * self.wheel_scroll_multiplier[axis]
+    }
+
+    fn route(self, projected_delta: Option<WidgetScrollDelta>) -> Option<WidgetScrollHitRoute> {
+        match projected_delta {
+            Some(projected_delta) => {
+                let mut source_dependent = false;
+                for axis in 0..2 {
+                    let projected_delta = if self.always_scroll_enabled_direction {
+                        projected_delta.x + projected_delta.y
+                    } else if axis == 0 {
+                        projected_delta.x
+                    } else {
+                        projected_delta.y
+                    };
+                    let scroll_delta =
+                        projected_delta * f64::from(self.wheel_scroll_multiplier[axis]);
+                    if self.accepts_axis(axis, scroll_delta) {
+                        return Some(WidgetScrollHitRoute::Framework);
+                    }
+                    source_dependent |= self.elastic_may_consume[axis] && scroll_delta != 0.0;
+                }
+                source_dependent.then_some(WidgetScrollHitRoute::Unknown)
+            }
+            None => (0..2)
+                .any(|axis| self.has_potential_capacity(axis))
+                .then_some(WidgetScrollHitRoute::Framework),
+        }
+    }
+
+    fn accepts_axis(self, axis: usize, scroll_delta: f64) -> bool {
+        if !self.direction_enabled[axis] {
+            return false;
+        }
+
+        let scrolling_up = self.offset[axis] > 0.0 && scroll_delta > 0.0;
+        let scrolling_down = self.offset[axis] < self.max_offset[axis] && scroll_delta < 0.0;
+        scrolling_up || scrolling_down
+    }
+
+    fn has_potential_capacity(self, axis: usize) -> bool {
+        if !self.direction_enabled[axis] {
+            return false;
+        }
+
+        let multiplier = self.wheel_scroll_multiplier[axis];
+        let multiplier_can_project = multiplier != 0.0 && !multiplier.is_nan();
+        multiplier_can_project
+            && (self.offset[axis] > 0.0 || self.offset[axis] < self.max_offset[axis])
+    }
+}
 
 /// Result of a hit-test against [`WidgetRects`].
 ///
